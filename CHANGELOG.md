@@ -1,3 +1,29 @@
+## [Unreleased]
+
+### Added
+- **Signed webhook verification.** ONVO's current webhook format
+  ([docs](https://docs.onvopay.com/en/webhooks/verify-signatures)) signs every
+  delivery with `X-Onvo-Signature: t=<unix>,v1=<hex>` (HMAC-SHA256 over
+  `"<t>.<raw body>"`, `whsec_...` signing secret, 300 s replay window, two `v1`
+  values during secret rotation), and it is the only format new endpoints can be
+  created with. New:
+  - `Onvo::Webhook.construct_signed_event(payload, signature_header, signing_secret, tolerance:, now:)`
+  - `Onvo::Webhook.construct_event_from_request(payload, headers, signing_secret:, webhook_secret:)`:
+    picks the format from the headers and never downgrades to the legacy check
+    when a signature header is present but invalid.
+  - `Onvo::Webhook::Signature.verify_signed_header!`, `Onvo::Webhook::TIMESTAMP_TOLERANCE`.
+  The signed event keeps ONVO's envelope (`event.data.object...`), snake_cased,
+  with user `metadata` untouched.
+
+### Changed
+- README and module docs now describe both formats; the static `X-Webhook-Secret`
+  scheme is documented as the legacy format. `Webhook.construct_event` is
+  unchanged.
+
+### Notes
+- Written from ONVO's documentation; not yet exercised against live signed
+  deliveries. Please report any difference in header or payload shape.
+
 ## [0.3.0] - 2026-07-28
 
 Verified against the full OpenAPI spec (`docs.onvopay.com/openapi.yaml`),

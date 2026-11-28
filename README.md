@@ -197,9 +197,19 @@ sessions = Onvo::Checkout::Session.list
 
 ## Webhooks
 
-Onvo doesn't sign webhook payloads — instead it sends the endpoint's own
-secret verbatim in the `X-Webhook-Secret` header. Verify it (a direct,
-constant-time comparison) and parse the event payload:
+ONVO has two webhook formats ([docs](https://docs.onvopay.com/en/webhooks)):
+
+| | Signed (current) | Legacy |
+|---|---|---|
+| New endpoints | the only format ONVO still creates | can no longer be created; existing ones keep working |
+| Authentication | `X-Onvo-Signature: t=<unix>,v1=<hex>`: HMAC-SHA256 of `"<t>.<raw body>"` keyed with the endpoint's `whsec_...` signing secret; 300 s replay window | the endpoint's secret sent verbatim in `X-Webhook-Secret` |
+| Event names | `checkout_session.succeeded`, `subscription_renewal.succeeded`, `subscription_renewal.failed`, ... | `checkout-session.succeeded`, `subscription.renewal.succeeded`, ... |
+| Body | `{ id, object: "event", createdAt, mode, accountId, type, data: { object: {...} } }` | `{ type, data: {...} }` |
+
+### Signed webhooks
+
+Verify against the **raw** request body (re-serialised JSON will not match) and
+parse the event:
 
 ```ruby
 # Rails example
@@ -207,32 +217,71 @@ class WebhooksController < ApplicationController
   skip_before_action :verify_authenticity_token
 
   def create
-    payload        = request.body.read
-    secret_header  = request.env["HTTP_X_WEBHOOK_SECRET"]
-    webhook_secret = ENV["ONVO_WEBHOOK_SECRET"]
+    payload = request.body.read
+    header  = request.env["HTTP_X_ONVO_SIGNATURE"]
+    secret  = ENV["ONVO_WEBHOOK_SIGNING_SECRET"] # whsec_...
 
     begin
-      event = Onvo::Webhook.construct_event(payload, secret_header, webhook_secret)
+      event = Onvo::Webhook.construct_signed_event(payload, header, secret)
     rescue Onvo::SignatureVerificationError => e
       render json: { error: e.message }, status: :bad_request and return
     end
 
     case event.type
-    when "payment-intent.succeeded"
-      pi = event.data
-      # fulfil the order
-    when "checkout-session.succeeded"
-      session = event.data
+    when "checkout_session.succeeded"
+      session = event.data.object # id, customer_id, subscription_id, metadata, ...
       # provision access
-    when "subscription.renewal.succeeded"
-      renewal = event.data
+    when "subscription_renewal.succeeded"
+      renewal = event.data.object # subscription_id, period_start, period_end, ...
       # extend the billing period
+    when "subscription_renewal.failed"
+      # warn the customer; renewal.error has type/code/message
     end
 
     head :ok
   end
 end
 ```
+
+- Signatures are compared in constant time. During a secret rotation ONVO sends
+  two `v1` values for 24 hours; either may match.
+- Deliveries more than 300 seconds from your clock are rejected. Pass
+  `tolerance:` to change that (and `now:` to inject a clock in tests).
+- `X-Onvo-Event-Id` identifies the event; deduplicate on it (or on `event.id`),
+  because ONVO retries deliveries.
+- User-defined `metadata` keys are returned exactly as you sent them (they are
+  not snake_cased).
+
+### Legacy webhooks
+
+For an endpoint still on the legacy format, verify the static secret
+(a direct, constant-time comparison) and parse the event payload:
+
+```ruby
+secret_header  = request.env["HTTP_X_WEBHOOK_SECRET"]
+webhook_secret = ENV["ONVO_WEBHOOK_SECRET"]
+
+event = Onvo::Webhook.construct_event(payload, secret_header, webhook_secret)
+event.type # => "checkout-session.succeeded"
+```
+
+### Accepting both (migrating from legacy)
+
+While moving an endpoint from the legacy to the signed format, one URL may
+receive either. `construct_event_from_request` chooses by header and **never
+falls back to the legacy check when `X-Onvo-Signature` is present but invalid**
+(that would let an attacker downgrade to the weaker scheme):
+
+```ruby
+event = Onvo::Webhook.construct_event_from_request(
+  payload, request.env,
+  signing_secret: ENV["ONVO_WEBHOOK_SIGNING_SECRET"],
+  webhook_secret: ENV["ONVO_WEBHOOK_SECRET"]
+)
+```
+
+Note that the two formats name events differently and the signed format has
+**no subscription-cancellation event** (see the ONVO events list).
 
 Webhook endpoints are registered in the Onvo Dashboard, not via the API —
 there is no `WebhookEndpoint` resource.
